@@ -120,10 +120,10 @@ async def index_registry_rows(conn: Any, table: str) -> list[dict]:
 
 async def live_index(conn: Any, key: str) -> dict | None:
     """The real index named `key` (index names are unique per schema, not per
-    table): {"table", "columns" (in order), "method"}, or None when there is
+    table): {"table", "columns" (in order), "method", "valid"}, or None when there is
     none. Expression columns come back as None entries."""
     row = await conn.fetchrow(
-        "select t.relname as tbl, am.amname as method, "
+        "select t.relname as tbl, am.amname as method, i.indisvalid as valid, "
         "array(select a.attname::text from unnest(i.indkey::int2[]) with ordinality k(attnum, ord) "
         "      left join pg_attribute a on a.attrelid = t.oid and a.attnum = k.attnum "
         "      order by k.ord) as cols "
@@ -136,7 +136,12 @@ async def live_index(conn: Any, key: str) -> dict | None:
     )
     if row is None:
         return None
-    return {"table": row["tbl"], "columns": list(row["cols"]), "method": row["method"]}
+    return {
+        "table": row["tbl"],
+        "columns": list(row["cols"]),
+        "method": row["method"],
+        "valid": bool(row["valid"]),
+    }
 
 
 async def trigger_exists(conn: Any, table: str, trigger: str) -> bool:
@@ -181,3 +186,17 @@ async def patch_registry_rows(conn: Any) -> list[dict]:
         return []
     rows = await conn.fetch("select * from _field_registry where source = 'patch'")
     return [dict(r) for r in rows]
+
+
+async def tables_pointing_at(conn: Any, table: str) -> set[str]:
+    """Names of the tables that hold a foreign key to `table` (a REFERENCE field,
+    or a child table's link to its parent)."""
+    rows = await conn.fetch(
+        "select distinct src.relname as name from pg_constraint c "
+        "join pg_class src on src.oid = c.conrelid "
+        "join pg_class dst on dst.oid = c.confrelid "
+        "join pg_namespace n on n.oid = dst.relnamespace "
+        "where c.contype = 'f' and n.nspname = 'public' and dst.relname = $1",
+        table,
+    )
+    return {r["name"] for r in rows}

@@ -54,12 +54,13 @@ import json
 import logging
 import re
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
 from pathlib import Path
 from typing import Any, Literal
 
 import arc
+import asyncpg
 
 from . import ddl, introspect
 from .fields import Field, FieldError
@@ -83,6 +84,7 @@ MIGRATION_LOCK_TIMEOUT = "30s"
 OpKind = Literal[
     "create_table",
     "drop_table",
+    "rename_table",
     "add_column",
     "drop_column",
     "rename_column",
@@ -140,6 +142,12 @@ class MigrationPlan:
         default_factory=dict
     )  # (table, field name) -> resolved target
     warnings: list[str] = dc_field(default_factory=list)  # e.g. "skipped patch for missing table"
+    # (table, plugin, field id) of fields that two or more patches declare identically: the
+    # registry keeps ONE owner, so the others' rows are not written (see _diff_table).
+    shared_skip: set[tuple[str, str, str]] = dc_field(default_factory=set)
+    # (old table, new table): an undeclared table whose fields and data types are exactly those
+    # of a table about to be created — probably a renamed schema file. The CLI asks; see build_plan.
+    rename_candidates: list[tuple[str, str]] = dc_field(default_factory=list)
 
     def destructive_ops(self) -> list[Op]:
         return [op for op in self.ops if op.destructive]
@@ -258,7 +266,9 @@ def refuse_patches_on_own_tables(schemas: list[TableSchema], patches: list[Table
 # Ordering + relational resolution — schemas only; patches never create a
 # table or own a child, so they never participate in this.
 # ------------------------------------------------------------------------ #
-def _resolve_child_owners(schemas: list[TableSchema]) -> dict[str, TableSchema]:
+def _resolve_child_owners(
+    schemas: list[TableSchema], patches: list[TableSchema] | None = None
+) -> dict[str, TableSchema]:
     """Every `child: true` schema must be targeted by exactly one TABLE
     field somewhere. Returns {child_schema_stem: owning TableSchema}.
 
@@ -273,7 +283,8 @@ def _resolve_child_owners(schemas: list[TableSchema]) -> dict[str, TableSchema]:
     schema that parsed fine and a relationship that did nothing."""
     by_stem = {s.source_path.stem: s for s in schemas}
     owners: dict[str, list[str]] = {}
-    for s in schemas:
+    # A TABLE field in a PATCH gives the patched table a child table too.
+    for s in [*schemas, *(patches or [])]:
         for f in s.child_fields():
             target_schema = by_stem.get(f.target)
             # An unresolvable target (matches no schema file at all) is
@@ -317,6 +328,31 @@ def _resolve_child_owners(schemas: list[TableSchema]) -> dict[str, TableSchema]:
     return {stem: by_stem[stem] for stem in by_stem if by_stem[stem].child}
 
 
+def prune_unresolved_patch_children(
+    schemas: list[TableSchema], patches: list[TableSchema]
+) -> tuple[list[TableSchema], list[str]]:
+    """A patch's TABLE field names a child schema of the PATCHING plugin. When
+    that schema is not loaded there is nothing to create: the field is dropped
+    from the patch for this run, with a warning, and the migration goes on.
+    Returns (patches, warnings)."""
+    known = {s.source_path.stem for s in schemas} | {s.table for s in schemas}
+    out: list[TableSchema] = []
+    warnings: list[str] = []
+    for patch in patches:
+        missing = [f for f in patch.fields if f.type == "TABLE" and f.target not in known]
+        if not missing:
+            out.append(patch)
+            continue
+        for f in missing:
+            warnings.append(
+                f"skipped field '{f.name}' of patch '{patch.source_path.name}' (plugin "
+                f"'{patch.plugin}'): it adds the child table '{f.target}' to '{patch.table}', but "
+                f"no schema named '{f.target}' is loaded, so there is nothing to apply."
+            )
+        out.append(replace(patch, fields=[f for f in patch.fields if f not in missing]))
+    return out, warnings
+
+
 #  resolve_ref_targets's own "logged once, not every call" set for the
 # table-name-spelling fallback below — module-level and never cleared, on
 # purpose: the point is one notice per distinct `target` value for the
@@ -358,6 +394,8 @@ def resolve_ref_targets(schemas: list[TableSchema]) -> dict[str, str]:
                             f"conventional spelling is the schema file's own stem "
                             f"('{target_schema.source_path.stem}')."
                         )
+                if target_schema is None and s.is_patch and f.type == "TABLE":
+                    continue  # a patch's child table whose schema is not loaded: skipped, with a warning
                 if target_schema is None:
                     raise MigrationError(
                         f"schema '{s.table}', field '{f.name}': target '{f.target}' "
@@ -519,9 +557,12 @@ def order_for_create(
 
     Only considers REFERENCE edges where BOTH ends are inside `tables` —
     matches order_for_clear's own scoping rule (a table already created in
-    an earlier migrate run isn't this ordering's problem). Raises
-    MigrationError on a circular REFERENCE dependency, same as
-    order_for_clear."""
+    an earlier migrate run isn't this ordering's problem).
+
+    A circular REFERENCE dependency no longer stops the migration: the tables
+    that cannot be ordered come last, and reference_cycle_edges() names the
+    REFERENCE fields whose foreign key is added in a second step, after every
+    table exists (order_for_clear still refuses a cycle)."""
     table_set = set(tables)
     adjacency: dict[str, set[str]] = {t: set() for t in tables}
     for (owner, _field), ref in ref_columns.items():
@@ -543,27 +584,57 @@ def order_for_create(
             if indegree[out] == 0:
                 heapq.heappush(heap, out)
 
-    if len(order) != len(tables):
-        remaining = sorted(set(tables) - set(order))
-        raise MigrationError(
-            f"cannot determine a safe create order for {remaining} — a circular "
-            f"REFERENCE dependency exists among them."
-        )
-    return order
+    return [*order, *sorted(set(tables) - set(order))]
+
+
+def reference_cycle_edges(
+    tables: list[str], ref_columns: dict[tuple[str, str], "ddl.RefColumn"]
+) -> set[tuple[str, str]]:
+    """The (owning table, REFERENCE field name) pairs that cannot be created
+    inline because their tables point at each other: every edge between the
+    tables order_for_create() could not place. Their foreign keys are added
+    after all tables exist, DEFERRABLE (so a transaction may fill both sides
+    before the keys are checked)."""
+    placed = order_for_create(tables, ref_columns)
+    table_set = set(tables)
+    adjacency: dict[str, set[str]] = {t: set() for t in tables}
+    for (owner, _field), ref in ref_columns.items():
+        if owner in table_set and ref.table in table_set and ref.table != owner:
+            adjacency[ref.table].add(owner)
+    indegree = {t: 0 for t in tables}
+    for outs in adjacency.values():
+        for out in outs:
+            indegree[out] += 1
+    ready = sorted(t for t, d in indegree.items() if d == 0)
+    seen: list[str] = []
+    while ready:
+        t = ready.pop(0)
+        seen.append(t)
+        for out in sorted(adjacency[t]):
+            indegree[out] -= 1
+            if indegree[out] == 0:
+                ready.append(out)
+    stuck = set(placed) - set(seen)
+    return {
+        (owner, field)
+        for (owner, field), ref in ref_columns.items()
+        if owner in stuck and ref.table in stuck and ref.table != owner
+    }
 
 
 def _order_and_link(
     schemas: list[TableSchema],
     ref_targets: dict[str, str],
     ref_columns: dict[tuple[str, str], "ddl.RefColumn"] | None = None,
-) -> tuple[list[TableSchema], dict[str, str]]:
+    patches: list[TableSchema] | None = None,
+) -> tuple[list[TableSchema], dict[str, str], set[tuple[str, str]]]:
     """Returns (ordered schemas — parents before children, each bucket
     itself ordered by REFERENCE dependency via order_for_create so a fresh
     CREATE TABLE never references a target that doesn't exist yet; parent_of
     map "child table" -> "parent table")."""
     by_stem = {s.source_path.stem: s for s in schemas}
     parent_of: dict[str, str] = {}
-    for s in schemas:
+    for s in [*schemas, *(patches or [])]:
         for f in s.child_fields():
             child_schema = by_stem[f.target]
             parent_of[child_schema.table] = s.table
@@ -571,12 +642,16 @@ def _order_and_link(
     parents = [s for s in schemas if not s.child]
     children = [s for s in schemas if s.child]
 
+    deferred: set[tuple[str, str]] = set()
     if ref_columns:
         by_table = {s.table: s for s in schemas}
+        for bucket in (parents, children):
+            names = [s.table for s in bucket]
+            deferred |= reference_cycle_edges(names, ref_columns)
         parents = [by_table[t] for t in order_for_create([s.table for s in parents], ref_columns)]
         children = [by_table[t] for t in order_for_create([s.table for s in children], ref_columns)]
 
-    return [*parents, *children], parent_of
+    return [*parents, *children], parent_of, deferred
 
 
 # ------------------------------------------------------------------------ #
@@ -592,6 +667,32 @@ def default_key(f: Field) -> str | None:
     if isinstance(f.default, (dict, list)):
         return json.dumps(f.default, sort_keys=True)
     return str(f.default)
+
+
+def same_definition(a: Field, b: Field) -> bool:
+    """Two declarations of one field are the same field when every storage and
+    validation attribute matches; only display hints (`list`, `group`) may differ."""
+    return replace(a, list=True, group=None) == replace(b, list=True, group=None)
+
+
+def _registry_row_matches(row: dict, f: Field) -> bool:
+    """Whether a _field_registry row records exactly the definition `f` declares."""
+    options = row.get("options")
+    old_options = json.loads(options) if isinstance(options, str) else options
+    return (
+        row["name"] == f.name
+        and row["type"] == f.type
+        and row.get("length") == f.length
+        and (
+            f.type != "DECIMAL"
+            or (row.get("precision") == f.precision and (row.get("scale") or 0) == (f.scale or 0))
+        )
+        and row.get("default") == default_key(f)
+        and bool(row["reqd"]) == f.required
+        and bool(row["unique"]) == f.unique
+        and (row.get("ref_field") or None) == (f.target_field if f.type == "REFERENCE" else None)
+        and (old_options is None or list(old_options) == list(f.options or ()))
+    )
 
 
 def _prev_sql_type(prev: dict) -> str | None:
@@ -693,6 +794,121 @@ def _drift_warnings(
     return out
 
 
+def _refuse_table_kind_change(schema: TableSchema, live: dict[str, dict]) -> None:
+    """`system` and `child` decide a table's basic shape (which columns pgdb
+    adds itself, whether it has a parent), so they cannot be switched on a table
+    that already exists: the columns would have to change under live data, and
+    the migration used to fail with "multiple primary keys" without saying why.
+    The live columns tell what the table was created as."""
+    declared = {f.name for f in schema.fields}
+    was = None
+    if schema.system:
+        if "_state" in live and "_state" not in declared:
+            was = "a normal or child table"
+    else:
+        live_child = {"parent", "idx"} <= set(live)
+        if "_state" not in live:
+            was = "a system table"
+        elif schema.child and not live_child:
+            was = "a normal table"
+        elif not schema.child and live_child and not {"parent", "idx"} <= declared:
+            was = "a child table"
+    if was is not None:
+        now = "a system" if schema.system else ("a child" if schema.child else "a normal")
+        raise MigrationError(
+            f"schema '{schema.source_path.name}' (plugin '{schema.plugin}'): table '{schema.table}' "
+            f"was created as {was} but is now declared as {now} table. The `system` and `child` "
+            f"flags can't be changed on an existing table. Restore the old flags, or create a "
+            f"new table (a new schema file) and move the data."
+        )
+
+
+def _using_expression(column: str, old_type: str, new_type: str, resolved_sql_type: str) -> str:
+    """The USING clause of a type change. A DATE turned into a DATETIME is read
+    as midnight UTC — a plain cast would use the database SESSION's time zone, so
+    the same migration would store different instants on different servers."""
+    if old_type == "DATE" and new_type == "DATETIME":
+        return f'"{column}"::timestamp AT TIME ZONE \'UTC\''
+    return f'"{column}"::{resolved_sql_type}'
+
+
+def _live_column_matches(column: dict | None, resolved_sql_type: str) -> bool:
+    """Whether a real column (information_schema row) already is `resolved_sql_type`."""
+    if column is None:
+        return False
+    base = resolved_sql_type.split("(")[0]
+    if _LIVE_DATA_TYPES.get(base) != column["data_type"]:
+        return False
+    match = re.fullmatch(r"VARCHAR\((\d+)\)", resolved_sql_type)
+    return match is None or column.get("character_maximum_length") == int(match.group(1))
+
+
+async def _refuse_unconvertible(
+    conn: Any,
+    schema: TableSchema,
+    f: Field,
+    prev: dict,
+    resolved_sql_type: str,
+    using: str,
+    live: dict[str, dict],
+) -> None:
+    """Try the conversion on every stored value now, read-only, so a value that
+    cannot become the new type stops the PLAN with a clear message instead of
+    failing in the middle of the migration."""
+    column = prev["name"]
+    if column not in live:
+        return
+    probe = using.replace(f'"{f.name}"', f'"{column}"')
+    try:
+        async with conn.transaction():
+            # count(v), not count(*): the planner would drop an unused expression
+            await conn.fetchval(f'SELECT count(v) FROM (SELECT {probe} AS v FROM "{schema.table}") _probe')
+    except asyncpg.PostgresError as exc:
+        raise MigrationError(
+            f"{'patch' if schema.is_patch else 'schema'} '{schema.source_path.name}' "
+            f"(plugin '{schema.plugin}'): the data type of field '{f.name}' on '{schema.table}' "
+            f"cannot be changed from {prev['type']} to {f.type} ({resolved_sql_type}): some "
+            f"existing values cannot be converted to the new type. Fix or remove those values "
+            f"first, or keep the current type. Nothing was changed."
+        ) from exc
+
+
+async def _refuse_removed_options(
+    conn: Any, schema: TableSchema, f: Field, prev: dict, live: dict[str, dict]
+) -> None:
+    """Options are checked by the application, not the database, so removing one
+    changes nothing in Postgres — and rows still holding it would quietly stop
+    validating. Refused while any row holds a value outside the new options; the
+    message asks for those rows to be remapped first. (A registry row from before
+    options were recorded has nothing to compare, so it is only recorded.)"""
+    raw = prev.get("options")
+    if raw is None or prev["name"] not in live:
+        return
+    old = json.loads(raw) if isinstance(raw, str) else list(raw)
+    new = list(f.options or ())
+    removed = [o for o in old if o not in new]
+    if not removed:
+        return
+    column = prev["name"]
+    outside = await conn.fetchval(
+        f'SELECT count(*) FROM "{schema.table}" WHERE "{column}" IS NOT NULL AND "{column}" <> ALL($1::text[])',
+        new,
+    )
+    if outside:
+        in_use = await conn.fetch(
+            f'SELECT "{column}" AS value, count(*) AS n FROM "{schema.table}" '
+            f'WHERE "{column}" = ANY($1::text[]) GROUP BY 1 ORDER BY 1',
+            removed,
+        )
+        detail = ", ".join(f"'{r['value']}' ({r['n']} row(s))" for r in in_use)
+        raise MigrationError(
+            f"{'patch' if schema.is_patch else 'schema'} '{schema.source_path.name}' "
+            f"(plugin '{schema.plugin}'): the options of SELECT field '{f.name}' on "
+            f"'{schema.table}' no longer include {removed}, but rows still hold {detail}. Remap "
+            f"those rows to one of {new} first, then run the migration again. Nothing was changed."
+        )
+
+
 async def _refuse_truncation(
     conn: Any,
     schema: TableSchema,
@@ -733,11 +949,12 @@ async def _refuse_orphans(
     match a row of the target. Checked at plan time when the target already
     exists; a target created in this same plan can't have rows to miss."""
     if not await introspect.table_exists(conn, ref.table):
-        return
-    orphans = await conn.fetchval(
-        f'SELECT count(*) FROM "{schema.table}" t WHERE t."{column}" IS NOT NULL AND NOT EXISTS '
-        f'(SELECT 1 FROM "{ref.table}" r WHERE r."{ref.column}"::text = t."{column}"::text)'
-    )
+        # Created empty in this same plan: any stored value is an orphan.
+        orphans = await conn.fetchval(
+            f'SELECT count(*) FROM "{schema.table}" WHERE "{column}" IS NOT NULL'
+        )
+    else:
+        orphans = await _count_orphans(conn, schema, column, ref)
     if orphans:
         raise MigrationError(
             f"{'patch' if schema.is_patch else 'schema'} '{schema.source_path.name}' "
@@ -745,6 +962,13 @@ async def _refuse_orphans(
             f"REFERENCE to '{ref.table}' — {orphans} stored value(s) match no row in "
             f"{ref.table}.{ref.column}. Fix or clear those values first."
         )
+
+
+async def _count_orphans(conn: Any, schema: TableSchema, column: str, ref: "ddl.RefColumn") -> int:
+    return await conn.fetchval(
+        f'SELECT count(*) FROM "{schema.table}" t WHERE t."{column}" IS NOT NULL AND NOT EXISTS '
+        f'(SELECT 1 FROM "{ref.table}" r WHERE r."{ref.column}"::text = t."{column}"::text)'
+    )
 
 
 def _column_snapshot_sql(table: str, column: str, *, old_name: str | None = None) -> str:
@@ -804,7 +1028,11 @@ async def _diff_indexes(conn: Any, schema: TableSchema, *, new_table: bool) -> l
                     sql=[create_sql],
                 )
             )
-        elif live_idx["columns"] != want_columns or live_idx["method"] != want_method:
+        elif (
+            live_idx["columns"] != want_columns
+            or live_idx["method"] != want_method
+            or not live_idx["valid"]  # a CONCURRENTLY build that failed halfway leaves an invalid index
+        ):
             ops.append(
                 Op(
                     kind="create_index",
@@ -834,6 +1062,32 @@ async def _diff_indexes(conn: Any, schema: TableSchema, *, new_table: bool) -> l
     return ops
 
 
+def check_patch_index_fields(schemas: list[TableSchema], patches: list[TableSchema]) -> None:
+    """A patch may index columns of the table it extends — the owner's own
+    fields and system columns as well as its own — but the patch file cannot see
+    those, so the names are checked here against everything loaded for the
+    table. A table whose schema is not loaded cannot be checked and is left to
+    the database."""
+    owners = {s.table: s for s in schemas}
+    patch_columns: dict[str, set[str]] = {}
+    for patch in patches:
+        patch_columns.setdefault(patch.table, set()).update(
+            f.name for f in patch.fields if f.is_column()
+        )
+    for patch in patches:
+        owner = owners.get(patch.table)
+        if owner is None:
+            continue
+        known = {c.name for c in owner.column_fields()} | patch_columns[patch.table]
+        for idx in patch.indexes:
+            unknown = [f for f in idx["fields"] if f not in known]
+            if unknown:
+                raise MigrationError(
+                    f"patch '{patch.source_path.name}' (plugin '{patch.plugin}'): index '{idx['key']}' "
+                    f"lists {unknown}, which are not columns of table '{patch.table}'."
+                )
+
+
 def check_declaration_clashes(schemas: list[TableSchema], patches: list[TableSchema]) -> None:
     """Two files that declare the same field id, the same column name or the
     same index key on one table can't both be right. The diff only compares a
@@ -857,6 +1111,14 @@ def check_declaration_clashes(schemas: list[TableSchema], patches: list[TableSch
             names[(decl.table, sf.name)] = (decl, sf.id, "a system column")
         for f in decl.fields:
             prior = ids.get((decl.table, f.id))
+            if (
+                prior is not None
+                and prior[0] is not decl
+                and prior[0].is_patch
+                and decl.is_patch
+                and same_definition(prior[1], f)
+            ):
+                continue  # the same patch field declared twice, exactly alike: shared, see _diff_table
             if prior is not None and prior[0] is not decl:
                 raise MigrationError(
                     f"field id '{f.id}' on table '{decl.table}' is declared by {label(prior[0])} "
@@ -900,6 +1162,9 @@ async def _diff_table(
     ref_columns: dict[tuple[str, str], "ddl.RefColumn"],
     parent_table: str | None,
     will_exist: frozenset[str] = frozenset(),
+    deferred_refs: frozenset[str] = frozenset(),
+    shared_declarers: dict[tuple[str, str], list[str]] | None = None,
+    shared_skip: set[tuple[str, str, str]] | None = None,
 ) -> tuple[list[Op], list[str], bool]:
     """Returns (ops, warnings, skipped). `skipped=True` means this schema/
     patch was NOT compared against anything — its target table doesn't
@@ -930,7 +1195,9 @@ async def _diff_table(
                 True,
             )
         await _diff_indexes(conn, schema, new_table=True)  # raises on a database-wide key clash
-        stmts = ddl.create_table_sql(schema, parent_table=parent_table, ref_columns=ref_columns)
+        stmts = ddl.create_table_sql(
+            schema, parent_table=parent_table, ref_columns=ref_columns, deferred_refs=deferred_refs
+        )
         return (
             [
                 Op(
@@ -979,6 +1246,8 @@ async def _diff_table(
     held_names = {row["name"]: row for row in all_rows}
     live = await introspect.live_columns(conn, schema.table)
     warnings = _drift_warnings(schema, mine, all_rows, live)
+    if live and not schema.is_patch:
+        _refuse_table_kind_change(schema, live)
     kind_name = "patch" if schema.is_patch else "schema"
 
     for fid, f in current.items():
@@ -986,14 +1255,47 @@ async def _diff_table(
             continue  # TABLE fields never have a column on THIS table — handled as a separate child schema
 
         if fid not in mine:
-            other_owner = next((r["plugin"] for r in others if r["id"] == fid), None)
-            if other_owner is not None:
+            other_row = next((r for r in others if r["id"] == fid), None)
+            other_owner = other_row["plugin"] if other_row is not None else None
+            declarers = (shared_declarers or {}).get((schema.table, fid), [])
+            if other_row is not None and not (
+                schema.is_patch
+                and other_row.get("source") == "patch"
+                and _registry_row_matches(other_row, f)
+            ):
                 raise MigrationError(
                     f"{kind_name} '{schema.source_path.name}' (plugin '{schema.plugin}') declares "
                     f"field id '{fid}' ('{f.name}') on table '{schema.table}', but that id "
                     f"already belongs to plugin '{other_owner}' — a plugin may only add new "
-                    f"field ids or modify field ids it already owns."
+                    f"field ids or modify field ids it already owns (a patch may re-declare another "
+                    f"patch's field only exactly as it is defined)."
                 )
+            if other_row is not None or (schema.is_patch and len(declarers) > 1):
+                # The same patch field declared by more than one plugin: the column
+                # exists once and the registry keeps ONE owner — the plugin that
+                # declared it first. When the owner stops declaring it (or is not
+                # loaded), the next declarer takes it over and the column stays.
+                if other_owner is not None and other_owner in declarers:
+                    owner_after = other_owner
+                elif declarers:
+                    owner_after = declarers[0]
+                else:
+                    owner_after = schema.plugin
+                if schema.plugin != owner_after:
+                    if shared_skip is not None:
+                        shared_skip.add((schema.table, schema.plugin, fid))
+                    warnings.append(
+                        f"info: field '{f.name}' ('{fid}') of {kind_name} '{schema.source_path.name}' "
+                        f"already exists on '{schema.table}' (declared by plugin '{owner_after}' "
+                        f"with the same definition) — not created again."
+                    )
+                    continue
+                if other_row is not None:
+                    warnings.append(
+                        f"info: field '{f.name}' ('{fid}') on '{schema.table}' now belongs to plugin "
+                        f"'{schema.plugin}' (it was '{other_owner}'); the column is kept."
+                    )
+                    continue
             holder = held_names.get(f.name)
             if holder is not None:
                 if holder["plugin"] == schema.plugin and holder["id"] not in current:
@@ -1068,45 +1370,36 @@ async def _diff_table(
             )
 
         was_reference = prev["type"] == "REFERENCE"
+        retarget: dict | None = None
         if f.type == "REFERENCE" and was_reference:
-            # Changing what an EXISTING REFERENCE field points at isn't
-            # automated — unlike a plain type/length change, this also means
-            # the FK constraint itself has to be dropped and recreated
-            # against a different column (or a different TABLE entirely),
-            # not just the column's type altered. Rather than guess at that
-            # sequence (and risk emitting SQL that silently does the wrong
-            # thing), this is a hard stop: drop the field and add it again
-            # as a new one, going through the existing (already-safe,
-            # already-Trash-backed) drop+add path.
-            #
-            # Checks BOTH target_field (which column on the target) AND the
-            # target TABLE itself — only target_field used to be compared
-            # here. A schema changing {"target": "Department"} to {"target":
-            # "Team"} on an existing field, with target_field unset both
-            # times, produced NO diff at all: prev["ref_field"] stayed None
-            # -> None (target_field never changed) and f.type stayed
-            # "REFERENCE" -> "REFERENCE" (so the type/length check below
-            # never fired either) — the live FK constraint kept pointing at
-            # the original table forever while the schema file claimed
-            # something else, with no error and no warning.
-            #
-            # A plain column BECOMING a REFERENCE is a different case, handled
-            # below: nothing exists yet to repoint, so the foreign key is just
-            # added.
+            # Pointing an existing REFERENCE at another table, or at another
+            # column (target_field), means replacing its foreign key: dropped
+            # here, added again below once the stored values are known to match
+            # the new target. Both steps are planned together, in one transaction.
             new_target_table = ref_columns[(schema.table, f.name)].table
             ref_field_changed = prev.get("ref_field") != f.target_field
             ref_table_changed = prev.get("ref_table") != new_target_table
             if ref_field_changed or ref_table_changed:
-                changed = []
-                if ref_table_changed:
-                    changed.append(f"target table from {prev.get('ref_table')!r} to {new_target_table!r}")
-                if ref_field_changed:
-                    changed.append(f"target_field from {prev.get('ref_field')!r} to {f.target_field!r}")
-                raise MigrationError(
-                    f"{'patch' if schema.is_patch else 'schema'} '{schema.source_path.name}' "
-                    f"(plugin '{schema.plugin}'), field '{f.name}': " + " and ".join(changed) + " — "
-                    "changing what an existing REFERENCE field points at isn't automated. Drop the "
-                    "field and add it again as a new one instead."
+                retarget = {"table": ref_table_changed, "field": ref_field_changed}
+                fk_names = await introspect.single_column_constraints(
+                    conn, schema.table, [prev["name"], f.name], "f"
+                )
+                ops.append(
+                    Op(
+                        kind="drop_foreign_key",
+                        table=schema.table,
+                        plugin=schema.plugin,
+                        source=source,
+                        description=(
+                            f'{schema.table}: DROP FOREIGN KEY on "{f.name}" '
+                            f"(it is pointed at {new_target_table} now)"
+                        ),
+                        sql=[
+                            f'ALTER TABLE "{schema.table}" DROP CONSTRAINT IF EXISTS "{name}"'
+                            for name in (fk_names or [f"{schema.table}_{prev['name']}_fkey"])
+                        ],
+                        destructive=False,
+                    )
                 )
 
         resolved_sql_type = (
@@ -1122,6 +1415,10 @@ async def _diff_table(
         physical_changed = not (was_reference and f.type == "REFERENCE") and (
             prev_sql_type != resolved_sql_type
         )
+        if retarget is not None:
+            # The old target column's type is not in the registry; the column
+            # itself says what it is now.
+            physical_changed = not _live_column_matches(live.get(prev["name"]), resolved_sql_type)
 
         if was_reference and f.type != "REFERENCE":
             # REFERENCE -> a plain column: the foreign key has to go too, or the
@@ -1146,6 +1443,8 @@ async def _diff_table(
 
         if physical_changed:
             await _refuse_truncation(conn, schema, f, prev, resolved_sql_type, prev_sql_type, live)
+            using = _using_expression(f.name, prev["type"], f.type, resolved_sql_type)
+            await _refuse_unconvertible(conn, schema, f, prev, resolved_sql_type, using, live)
             lossy = (prev["type"], f.type) in _LOSSY_TYPE_CHANGES
             ops.append(
                 Op(
@@ -1168,7 +1467,7 @@ async def _diff_table(
                         # same safety net a dropped column gets, so a conversion
                         # that loses information can still be undone.
                         _column_snapshot_sql(schema.table, f.name, old_name=prev["name"]),
-                        f'ALTER TABLE "{schema.table}" ALTER COLUMN "{f.name}" TYPE {resolved_sql_type} USING "{f.name}"::{resolved_sql_type}',
+                        f'ALTER TABLE "{schema.table}" ALTER COLUMN "{f.name}" TYPE {resolved_sql_type} USING {using}',
                     ],
                     destructive=True,
                 )
@@ -1191,7 +1490,7 @@ async def _diff_table(
                 )
             )
 
-        if f.type == "REFERENCE" and not was_reference:
+        if f.type == "REFERENCE" and (not was_reference or retarget is not None):
             ref = ref_columns[(schema.table, f.name)]
             await _refuse_orphans(conn, schema, f, prev["name"], ref)
             ops.append(
@@ -1283,6 +1582,9 @@ async def _diff_table(
                     )
                 )
 
+        if f.type == "SELECT":
+            await _refuse_removed_options(conn, schema, f, prev, live)
+
         new_default = default_key(f)
         if not f.primary_key and new_default != prev.get("default"):
             if f.default is None:
@@ -1321,6 +1623,20 @@ async def _diff_table(
             continue
         if prev["type"] == "TABLE":
             continue  # a child-table field never had a column here, so there is nothing to drop
+        if any(
+            plugin != schema.plugin
+            for plugin in (shared_declarers or {}).get((schema.table, prev["id"]), [])
+        ):
+            continue  # another plugin's patch declares the same field: the column stays, it takes over
+        if prev["name"] in schema.skipped_fields:
+            # The file lists this field without an id: the registry still holds
+            # its id, so the column is kept (never dropped for a missing id).
+            warnings.append(
+                f"{schema.source_path.name}: field '{prev['name']}' has no id in the file, but the "
+                f"column exists (registry id '{prev['id']}') — kept as it is. Add "
+                f"\"id\": \"{prev['id']}\" to that field in the file."
+            )
+            continue
         # A field is only "missing, therefore dropped" if the file being
         # diffed right now is the same KIND of file that declared it in the
         # first place (found by testing this against a real DB: adding a
@@ -1381,18 +1697,38 @@ async def _diff_unique_together(
     for key, ut in declared.items():
         if key in mine:
             if sorted(mine[key]["fields"]) != sorted(ut["fields"]):
-                # Same "id/key is the stable identity, not the fields
-                # behind it" posture as a REFERENCE field's target change
-                # (§ _diff_table above) — changing the columns of an
-                # existing composite constraint isn't automated, since
-                # that's really a different constraint wearing the same
-                # name. Hard stop, before any SQL runs.
-                raise MigrationError(
-                    f"schema '{schema.source_path.name}' (plugin '{schema.plugin}'): "
-                    f"unique_together '{key}' changed its fields from "
-                    f"{mine[key]['fields']} to {ut['fields']} — changing an existing "
-                    f"composite constraint's columns isn't automated. Remove '{key}' "
-                    f"and declare a new group under a different key instead."
+                # Same key, other columns: the old constraint is dropped and the
+                # new one added in the same plan (one transaction). The add fails
+                # — and everything rolls back — if existing rows break the new
+                # combination, exactly as a brand-new group would.
+                cols = ", ".join(ut["fields"])
+                ops.append(
+                    Op(
+                        kind="drop_unique_together",
+                        table=schema.table,
+                        plugin=schema.plugin,
+                        source="schema",
+                        description=(
+                            f'{schema.table}: DROP CONSTRAINT "{key}" '
+                            f"(its fields change from {mine[key]['fields']} to {ut['fields']})"
+                        ),
+                        sql=[ddl.drop_unique_together_sql(schema.table, key)],
+                        destructive=False,
+                    )
+                )
+                ops.append(
+                    Op(
+                        kind="add_unique_together",
+                        table=schema.table,
+                        plugin=schema.plugin,
+                        source="schema",
+                        description=(
+                            f'{schema.table}: ADD CONSTRAINT "{key}" UNIQUE ({cols}) — '
+                            f"REVIEW: fails if duplicate combinations already exist"
+                        ),
+                        sql=[ddl.unique_together_sql(schema.table, ut)],
+                        destructive=True,
+                    )
                 )
             continue
         exists = await introspect.constraint_exists(conn, schema.table, key)
@@ -1503,7 +1839,83 @@ def _drop_column_op(
 # ------------------------------------------------------------------------ #
 # Public entry points
 # ------------------------------------------------------------------------ #
+class _PlanRolledBack(Exception):
+    """Raised inside build_plan's look-ahead transaction to roll it back."""
+
+
+def _rename_table_op(old: str, new: str, plugin: str) -> Op:
+    return Op(
+        kind="rename_table",
+        table=new,
+        plugin=plugin,
+        description=(
+            f'RENAME TABLE "{old}" TO "{new}" — rows, indexes and triggers move with it; the '
+            f"registries follow. Patches of other plugins that target '{old}' must be renamed too."
+        ),
+        sql=[
+            f'ALTER TABLE "{old}" RENAME TO "{new}"',
+            f"UPDATE _field_registry SET \"table\" = '{_q(new)}' WHERE \"table\" = '{_q(old)}'",
+            f"UPDATE _field_registry SET ref_table = '{_q(new)}' WHERE ref_table = '{_q(old)}'",
+            f"UPDATE _unique_together SET \"table\" = '{_q(new)}' WHERE \"table\" = '{_q(old)}'",
+            f"UPDATE _index_registry SET \"table\" = '{_q(new)}' WHERE \"table\" = '{_q(old)}'",
+        ],
+    )
+
+
 async def build_plan(
+    conn: Any,
+    schemas: list[TableSchema],
+    patches: list[TableSchema] | None = None,
+    *,
+    only_table: str | None = None,
+    allow_drops: bool = False,
+    renames: dict[str, str] | None = None,
+) -> MigrationPlan:
+    """See _build_plan. `renames` ({old table: new table}) turns "this table is
+    gone and that one is new" into one RENAME: the old table must be registered
+    and no longer declared, the new one declared and not yet existing. The rest
+    of the plan is then built as if the rename had already happened — so the new
+    schema file decides what the table keeps: an index or an audit trigger it
+    does not mention is dropped, and the fields are compared as usual. (The
+    rename is tried inside a transaction that is rolled back, which holds the
+    table's lock for the length of the planning; nothing is changed.)"""
+    if not renames:
+        return await _build_plan(
+            conn, schemas, patches, only_table=only_table, allow_drops=allow_drops
+        )
+    declared = {s.table: s for s in schemas}
+    rename_ops: list[Op] = []
+    for old, new in sorted(renames.items()):
+        if new not in declared:
+            raise MigrationError(f"cannot rename '{old}' to '{new}': no loaded schema declares '{new}'.")
+        if old in declared:
+            raise MigrationError(f"cannot rename '{old}': a loaded schema still declares it.")
+        if not await introspect.registry_rows(conn, old) or not await introspect.table_exists(conn, old):
+            raise MigrationError(f"cannot rename '{old}': it is not a table pgdb manages.")
+        if await introspect.table_exists(conn, new):
+            raise MigrationError(f"cannot rename '{old}' to '{new}': '{new}' already exists.")
+        rename_ops.append(_rename_table_op(old, new, declared[new].plugin))
+    holder: dict[str, MigrationPlan] = {}
+    try:
+        async with conn.transaction():
+            for op in rename_ops:
+                for stmt in op.sql:
+                    await conn.execute(stmt)
+            holder["plan"] = await _build_plan(
+                conn, schemas, patches, only_table=only_table, allow_drops=allow_drops
+            )
+            raise _PlanRolledBack
+    except _PlanRolledBack:
+        pass
+    plan = holder["plan"]
+    leading = 0
+    while leading < len(plan.ops) and plan.ops[leading].table == "_bootstrap":
+        leading += 1
+    plan.ops[leading:leading] = rename_ops
+    return plan
+
+
+async def _build_plan(
     conn: Any,
     schemas: list[TableSchema],
     patches: list[TableSchema] | None = None,
@@ -1555,15 +1967,26 @@ async def build_plan(
             )
         )
 
-    _resolve_child_owners(schemas)  # validates ownership; raises MigrationError on violation
+    patches, child_warnings = prune_unresolved_patch_children(schemas, patches)
+    plan.warnings.extend(child_warnings)
+    plan.warnings.extend(w for decl in [*schemas, *patches] for w in decl.warnings)
+    _resolve_child_owners(schemas, patches)  # validates ownership; raises MigrationError on violation
     refuse_patches_on_own_tables(schemas, patches)  # a plugin never patches a table it owns
     check_declaration_clashes(schemas, patches)  # one id/name/index key = one file
+    shared_declarers: dict[tuple[str, str], list[str]] = {}
+    for patch in patches:
+        for pf in patch.fields:
+            if pf.is_column():
+                shared_declarers.setdefault((patch.table, pf.id), []).append(patch.plugin)
+    check_patch_index_fields(schemas, patches)  # a patch may index the owner's columns
     system_tables = {s.table for s in schemas if s.system}
     ref_targets = resolve_ref_targets([*schemas, *patches])
     ref_columns = resolve_ref_columns(
         [*schemas, *patches], ref_targets
     )  # validates target_field ownership/uniqueness
-    ordered, parent_of = _order_and_link(schemas, ref_targets, ref_columns)
+    ordered, parent_of, deferred_edges = _order_and_link(
+        schemas, ref_targets, ref_columns, patches
+    )
 
     targets = [*ordered, *patches]
     if only_table:
@@ -1609,12 +2032,25 @@ async def build_plan(
             # first, which masked this exact ordering dependency.
             seen_plugins.add(schema.plugin)
 
+        parent_name = parent_of.get(schema.table)
+        if (
+            schema.child
+            and parent_name is not None
+            and parent_name not in will_exist
+            and not await introspect.table_exists(conn, parent_name)
+        ):
+            plan.warnings.append(
+                f"skipped child table '{schema.table}' (plugin '{schema.plugin}'): its parent "
+                f"table '{parent_name}' does not exist yet, so there is nothing to attach it to."
+            )
+            continue
         table_ops, warns, skipped = await _diff_table(
             conn,
             schema,
             ref_targets=ref_targets,
             ref_columns=ref_columns,
             parent_table=parent_of.get(schema.table),
+            deferred_refs=frozenset(f for (t, f) in deferred_edges if t == schema.table),
         )
         plan.ops.extend(table_ops)
         plan.warnings.extend(warns)
@@ -1670,6 +2106,27 @@ async def build_plan(
                     )
                 )
 
+    # Tables that point at each other were created without those foreign keys;
+    # they are added now that every table exists (a second step, same plan).
+    created_now = {op.table for op in plan.ops if op.kind == "create_table"}
+    for owner, field_name in sorted(deferred_edges):
+        if owner not in created_now:
+            continue
+        ref = ref_columns[(owner, field_name)]
+        owner_schema = next(s for s in ordered if s.table == owner)
+        plan.ops.append(
+            Op(
+                kind="add_foreign_key",
+                table=owner,
+                plugin=owner_schema.plugin,
+                description=(
+                    f'{owner}: ADD FOREIGN KEY "{field_name}" -> {ref.table}({ref.column}) '
+                    f"(circular REFERENCE: added after both tables exist)"
+                ),
+                sql=[ddl.deferred_foreign_key_sql(owner, field_name, ref)],
+            )
+        )
+
     for patch in patches:
         if only_table and patch not in targets:
             continue
@@ -1693,6 +2150,8 @@ async def build_plan(
             ref_columns=ref_columns,
             parent_table=None,
             will_exist=frozenset(will_exist),
+            shared_declarers=shared_declarers,
+            shared_skip=plan.shared_skip,
         )
         plan.ops.extend(patch_ops)
         plan.warnings.extend(warns)
@@ -1700,11 +2159,12 @@ async def build_plan(
             applied.append(patch)
 
     if not only_table:
-        drop_ops, drop_warnings = await _dropped_table_ops(
+        drop_ops, drop_warnings, candidates = await _dropped_table_ops(
             conn, ordered, allow_drops=allow_drops
         )
         plan.ops.extend(drop_ops)
         plan.warnings.extend(drop_warnings)
+        plan.rename_candidates = candidates
     orphan_ops, orphan_warnings = await _orphaned_patch_ops(
         conn, ordered, patches, only_table=only_table, allow_drops=allow_drops
     )
@@ -1720,11 +2180,22 @@ async def build_plan(
     return plan
 
 
-async def apply_plan(conn: Any, plan: MigrationPlan, *, reference: str) -> None:
+async def apply_plan(
+    conn: Any, plan: MigrationPlan, *, reference: str, concurrent_indexes: bool = False
+) -> None:
     """Executes every op's SQL in order, overwrites _field_registry to
     match, and records _patch_history — all in one transaction so a
     failure partway through never leaves bookkeeping out of sync with the
-    actual tables."""
+    actual tables.
+
+    `concurrent_indexes=True` (`arc pgdb migrate --concurrent-indexes`): the
+    index builds are left out of that transaction and run afterwards with
+    CREATE INDEX CONCURRENTLY, which does not block writes to the table while
+    it builds (it cannot run inside a transaction). Meant for very large tables.
+    If such a build fails Postgres leaves an invalid index behind; the next
+    migrate sees it is invalid and builds it again."""
+    deferred = [op for op in plan.ops if concurrent_indexes and op.kind == "create_index"]
+    deferred_ids = {id(op) for op in deferred}
     async with conn.transaction():
         # A migration is not an application query. The pool's statement timeout
         # (30 s by default) and idle-in-transaction timeout would cancel a long
@@ -1736,9 +2207,11 @@ async def apply_plan(conn: Any, plan: MigrationPlan, *, reference: str) -> None:
         await conn.execute("SET LOCAL idle_in_transaction_session_timeout = 0")
         await conn.execute(f"SET LOCAL lock_timeout = '{MIGRATION_LOCK_TIMEOUT}'")
         for op in plan.ops:
+            if id(op) in deferred_ids:
+                continue
             for stmt in op.sql:
                 await conn.execute(stmt)
-        for stmt in registry_upsert_sql(plan.schemas, plan.ref_targets):
+        for stmt in registry_upsert_sql(plan.schemas, plan.ref_targets, skip=plan.shared_skip):
             await conn.execute(stmt)
         for stmt in unique_together_upsert_sql(plan.schemas):
             await conn.execute(stmt)
@@ -1746,6 +2219,75 @@ async def apply_plan(conn: Any, plan: MigrationPlan, *, reference: str) -> None:
             await conn.execute(stmt)
         for stmt in patch_history_sql(plan.ops, reference):
             await conn.execute(stmt)
+    if deferred:
+        await _build_indexes_concurrently(conn, deferred)
+
+
+async def _build_indexes_concurrently(conn: Any, ops: list[Op]) -> None:
+    """Runs the (already committed) migration's index builds one by one with
+    CONCURRENTLY, outside any transaction, with the statement timeout lifted for
+    this connection and put back afterwards."""
+    previous = await conn.fetchval("SHOW statement_timeout")
+    await conn.execute("SET statement_timeout = 0")
+    try:
+        for op in ops:
+            for stmt in op.sql:
+                stmt = stmt.replace("DROP INDEX IF EXISTS", "DROP INDEX CONCURRENTLY IF EXISTS", 1)
+                stmt = stmt.replace("CREATE INDEX ", "CREATE INDEX CONCURRENTLY ", 1)
+                try:
+                    await conn.execute(stmt)
+                except asyncpg.PostgresError as exc:
+                    raise MigrationError(
+                        f"the schema changes were applied, but building an index concurrently failed "
+                        f"({op.description}): {exc}. Postgres may have left an invalid index; the "
+                        f"next `arc pgdb migrate` builds it again."
+                    ) from exc
+    finally:
+        await conn.execute(f"SET statement_timeout = '{previous}'")
+
+
+#: A dropped table is copied to _trash this many rows per statement.
+TABLE_DROP_CHUNK_SIZE = 10_000
+
+
+def _table_snapshot_sql(table: str) -> str:
+    """Copies every row of `table` into _trash (one entry per row, the format
+    recovery reads) in chunks of TABLE_DROP_CHUNK_SIZE rows, so no single
+    statement holds a million rows at once. Each chunk runs in its own
+    sub-block (a savepoint); a failing chunk stops the whole migration with the
+    position it reached, and the one commit is the migration's own. The table
+    is locked against writes first, so the chunks (walked in physical order)
+    see one consistent set of rows."""
+    n = TABLE_DROP_CHUNK_SIZE
+    return f"""
+DO $arc_snapshot$
+DECLARE
+    last_pos tid := '(0,0)';
+    copied bigint;
+BEGIN
+    LOCK TABLE "{table}" IN SHARE MODE;
+    LOOP
+        BEGIN
+            WITH chunk AS (
+                SELECT x.ctid AS pos, to_jsonb(x) AS doc FROM "{table}" x
+                WHERE x.ctid > last_pos ORDER BY x.ctid LIMIT {n}
+            ), written AS (
+                INSERT INTO _trash ("table", drop_type, snapshot, deleted_at)
+                SELECT '{_q(table)}', 'Table', doc, now() FROM chunk ORDER BY pos
+                RETURNING 1
+            )
+            SELECT (SELECT count(*) FROM written),
+                   COALESCE((SELECT pos FROM chunk ORDER BY pos DESC LIMIT 1), last_pos)
+            INTO copied, last_pos;
+        EXCEPTION WHEN OTHERS THEN
+            RAISE EXCEPTION 'copying table "{table}" to _trash failed in the chunk after row position %: %',
+                last_pos, SQLERRM;
+        END;
+        EXIT WHEN copied < {n};
+    END LOOP;
+END
+$arc_snapshot$
+"""
 
 
 async def _orphaned_patch_ops(
@@ -1762,12 +2304,15 @@ async def _orphaned_patch_ops(
     With `allow_drops` each such column is dropped (values copied to _trash
     first, registry row forgotten); otherwise it is reported and kept."""
     declared_patch_keys = {(p.table, p.plugin) for p in patches}
+    declared_patch_ids = {(p.table, f.id) for p in patches for f in p.fields}
     declared_tables = {s.table for s in declared}
     by_owner: dict[tuple[str, str], list[dict]] = {}
     for row in await introspect.patch_registry_rows(conn):
         key = (row["table"], row["plugin"])
         if key in declared_patch_keys or row["table"] not in declared_tables:
             continue  # still declared, or the whole table is handled as a table drop
+        if (row["table"], row["id"]) in declared_patch_ids:
+            continue  # another plugin's patch declares this field: it takes it over
         if only_table and row["table"] != only_table:
             continue
         by_owner.setdefault(key, []).append(row)
@@ -1795,7 +2340,7 @@ async def _orphaned_patch_ops(
 
 async def _dropped_table_ops(
     conn: Any, declared: list[TableSchema], *, allow_drops: bool = False
-) -> tuple[list[Op], list[str]]:
+) -> tuple[list[Op], list[str], list[tuple[str, str]]]:
     """Tables in the registry that no loaded schema declares. "Not declared"
     also describes a disabled plugin, a plugin that failed to load, another git
     branch and a renamed schema file — so without `allow_drops` nothing is
@@ -1803,23 +2348,34 @@ async def _dropped_table_ops(
     copied to _trash and the table dropped."""
     declared_names = {s.table for s in declared}
     if not await introspect.bootstrap_applied(conn):
-        return [], []
-    registry = await conn.fetch('select "table", id, plugin from _field_registry')
-    ids_by_table: dict[str, set[str]] = {}
+        return [], [], []
+    registry = await conn.fetch('select "table", id, name, type, plugin from _field_registry')
+    ids_by_table: dict[str, set[tuple[str, str, str]]] = {}
     owners_by_table: dict[str, set[str]] = {}
     for row in registry:
-        ids_by_table.setdefault(row["table"], set()).add(row["id"])
+        ids_by_table.setdefault(row["table"], set()).add((row["id"], row["name"], row["type"]))
         owners_by_table.setdefault(row["table"], set()).add(row["plugin"])
     new_tables = {
-        s.table: {f.id for f in s.fields}
+        s.table: {(f.id, f.name, f.type) for f in s.fields}
         for s in declared
         if s.table not in ids_by_table and not s.is_patch
     }
     ops: list[Op] = []
     warnings: list[str] = []
+    rename_candidates: list[tuple[str, str]] = []
+    undeclared = {t for t in ids_by_table if t not in declared_names}
     for table in sorted(ids_by_table):
         if table in declared_names:
             continue
+        referrers = sorted(await introspect.tables_pointing_at(conn, table) - {table})
+        # A table is only dropped together with every table that points at it.
+        blocked_by = [r for r in referrers if r not in undeclared]
+        if allow_drops and blocked_by:
+            raise MigrationError(
+                f"cannot drop table '{table}': table(s) {blocked_by} still point to it "
+                f"(REFERENCE or child-table links). Remove those fields (or drop those tables "
+                f"in the same run) first. Nothing was changed."
+            )
         # A table can have more than one owning plugin (a schema plus
         # patches from others) — attribute the drop to the alphabetically
         # first owner. Cosmetic only: which plugin's generated .sql file
@@ -1827,10 +2383,12 @@ async def _dropped_table_ops(
         # snapshotted to _trash first, regardless of owner).
         plugin = sorted(owners_by_table[table])[0]
         renamed_to = next((n for n, ids in new_tables.items() if ids == ids_by_table[table]), None)
+        if renamed_to:
+            rename_candidates.append((table, renamed_to))
         hint = (
-            f" It has exactly the fields of the new table '{renamed_to}': this looks like a "
-            f"RENAMED schema file. A rename is not automated — dropping '{table}' would leave "
-            f"'{renamed_to}' empty."
+            f" It has exactly the fields and data types of the new table '{renamed_to}': this "
+            f"looks like a RENAMED schema file. `arc pgdb migrate` asks whether to rename it; "
+            f"otherwise '{renamed_to}' is created empty."
             if renamed_to
             else ""
         )
@@ -1842,16 +2400,17 @@ async def _dropped_table_ops(
                 f"`arc pgdb migrate --allow-drops` (its rows are saved to _trash first)."
             )
             continue
-        snapshot_sql = (
-            f'INSERT INTO _trash ("table", drop_type, snapshot, deleted_at) '
-            f"SELECT '{_q(table)}', 'Table', to_jsonb(t), now() FROM \"{table}\" t"
-        )
+        snapshot_sql = _table_snapshot_sql(table)
         ops.append(
             Op(
                 kind="drop_table",
                 table=table,
                 plugin=plugin,
-                description=f'DROP TABLE "{table}" — every row snapshotted to _trash first' + hint,
+                description=(
+                    f'DROP TABLE "{table}" — every row snapshotted to _trash first'
+                    + (f" (also pointed at by {referrers}, dropped in the same run)" if referrers else "")
+                    + hint
+                ),
                 sql=[
                     snapshot_sql,
                     # CASCADE, not a plain DROP: when more than one
@@ -1876,10 +2435,14 @@ async def _dropped_table_ops(
                 destructive=True,
             )
         )
-    return ops, warnings
+    return ops, warnings, rename_candidates
 
 
-def registry_upsert_sql(schemas: list[TableSchema], ref_targets: dict[str, str]) -> list[str]:
+def registry_upsert_sql(
+    schemas: list[TableSchema],
+    ref_targets: dict[str, str],
+    skip: set[tuple[str, str, str]] | frozenset = frozenset(),
+) -> list[str]:
     """After applying a plan, _field_registry is overwritten to match the
     schemas/patches just applied — this IS the "previous state" the next
     diff runs against. Scoped by (table, plugin) — NOT just table — so
@@ -1911,13 +2474,20 @@ def registry_upsert_sql(schemas: list[TableSchema], ref_targets: dict[str, str])
     for schema in schemas:
         key = (schema.table, schema.plugin)
         if key not in seen_table_plugin:
+            keep = ""
+            if schema.skipped_fields:
+                # Rows of fields listed without an id stay registered (their columns stay).
+                names = ", ".join(f"'{_q(n)}'" for n in schema.skipped_fields)
+                keep = f" AND name NOT IN ({names})"
             stmts.append(
                 f"DELETE FROM _field_registry WHERE \"table\" = '{_q(schema.table)}' "
-                f"AND plugin = '{_q(schema.plugin)}'"
+                f"AND plugin = '{_q(schema.plugin)}'{keep}"
             )
             seen_table_plugin.add(key)
         source = "patch" if schema.is_patch else "schema"
         for f in schema.fields:
+            if (schema.table, schema.plugin, f.id) in skip:
+                continue  # a shared patch field: the registry row stays with its owner
             length = f.length if f.length is not None else "NULL"
             # precision/scale — DECIMAL only, NULL otherwise (mirrors length's
             # own "NULL unless this type actually uses it" convention above).
@@ -1935,6 +2505,13 @@ def registry_upsert_sql(schemas: list[TableSchema], ref_targets: dict[str, str])
             ref_field = (
                 f"'{_q(f.target_field)}'"
                 if f.type == "REFERENCE" and f.target_field is not None
+                else "NULL"
+            )
+            # SELECT options, as JSON text: what the next diff compares to notice
+            # that an option was removed (see _refuse_removed_options).
+            options = (
+                f"'{_q(json.dumps(list(f.options)))}'"
+                if f.type == "SELECT" and f.options
                 else "NULL"
             )
             # ON CONFLICT, not a plain INSERT: a patch legitimately
@@ -1955,16 +2532,17 @@ def registry_upsert_sql(schemas: list[TableSchema], ref_targets: dict[str, str])
             stmts.append(
                 "INSERT INTO _field_registry "
                 '(id, name, "table", type, length, precision, scale, reqd, "unique", "default", '
-                "ref_table, ref_field, source, plugin) "
+                "ref_table, ref_field, source, plugin, options) "
                 f"VALUES ('{_q(f.id)}', '{_q(f.name)}', '{_q(schema.table)}', '{_q(f.type)}', {length}, "
                 f"{precision}, {scale}, {f.required}, {f.unique}, {default}, {ref_table}, {ref_field}, "
-                f"'{source}', '{_q(schema.plugin)}') "
+                f"'{source}', '{_q(schema.plugin)}', {options}) "
                 'ON CONFLICT ("table", id) DO UPDATE SET '
                 "name = EXCLUDED.name, type = EXCLUDED.type, length = EXCLUDED.length, "
                 "precision = EXCLUDED.precision, scale = EXCLUDED.scale, reqd = EXCLUDED.reqd, "
                 '"unique" = EXCLUDED."unique", "default" = EXCLUDED."default", '
                 "ref_table = EXCLUDED.ref_table, ref_field = EXCLUDED.ref_field, "
-                "source = EXCLUDED.source, plugin = EXCLUDED.plugin, updated_at = now()"
+                "source = EXCLUDED.source, plugin = EXCLUDED.plugin, "
+                "options = EXCLUDED.options, updated_at = now()"
             )
     return stmts
 

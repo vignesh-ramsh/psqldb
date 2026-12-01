@@ -295,6 +295,14 @@ class PgDbProvider:
     # this method itself never touches the database, it only makes THIS
     # process's own registry agree with what the database now looks like.
     # ------------------------------------------------------------------ #
+    def forget_schema_file(self, path: Path) -> None:
+        """Removes ONE schema file's entry from this process's in-memory registry
+        (a table whose file was renamed: the old name must stop resolving here).
+        The counterpart of reload_schema_file; also in-process only."""
+        self._schemas = [s for s in self._schemas if s.source_path != path]
+        self._by_table = {t: s for t, s in self._by_table.items() if s.source_path != path}
+        self._invalidate_schema_caches()
+
     def reload_schema_file(self, path: Path, *, plugin: str, is_patch: bool) -> TableSchema:
         """Re-parses ONE schema/patch file from disk and replaces its entry
         in this process's in-memory registry (self._schemas/_patches,

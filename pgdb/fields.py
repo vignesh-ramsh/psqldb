@@ -18,7 +18,10 @@ This module is Postgres-shaped on purpose (docs/arc.MD §3.4 addendum: pgdb
 
 from __future__ import annotations
 
+import datetime as _dt
+import json
 import re
+import uuid as _uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -75,6 +78,25 @@ APP_VALIDATED_TYPES = frozenset({"EMAIL", "PHONE", "SELECT", "TABLE"})
 CANONICAL_TYPES = frozenset(_SQL_TEMPLATES) | {"TABLE"}
 
 DEFAULT_STRING_LENGTH = 255
+DEFAULT_DECIMAL_PRECISION = 18
+DEFAULT_DECIMAL_SCALE = 2
+
+#: A field name is a physical column name. 50 characters is the project's limit
+#: (Postgres's own is 63 and cuts silently, so a stricter limit leaves room and
+#: keeps names readable).
+MAX_FIELD_NAME_LENGTH = 50
+
+#: The longest VARCHAR Postgres accepts.
+MAX_STRING_LENGTH = 10_485_760
+
+#: A field id: two capital letters and two digits (AA01, BC12) — its identity
+#: for ever, so a typo must not silently become a new field.
+FIELD_ID_RE = re.compile(r"^[A-Z]{2}[0-9]{2}$")
+
+_LENGTH_TYPES = frozenset({"STRING", "EMAIL", "PHONE", "SELECT"})
+_BOOL_WORDS = frozenset({"true", "false", "t", "f", "yes", "no", "y", "n", "on", "off", "1", "0"})
+_INT_LIMITS = {"INT": 2_147_483_647, "BIGINT": 9_223_372_036_854_775_807}
+_NOW_DEFAULTS = frozenset({"now", "now()", "current_timestamp", "today", "current_date"})
 
 
 class FieldError(ValueError):
@@ -185,6 +207,11 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
         raise FieldError(
             f"{where}: missing required string key 'id' (a stable field identity, e.g. \"AA01\")."
         )
+    if not FIELD_ID_RE.match(field_id):
+        raise FieldError(
+            f"{where}: field id '{field_id}' is invalid — an id is two capital letters and "
+            f"two digits, for example \"AA01\". The id is the field's identity for ever."
+        )
     name = raw.get("name")
     if not name or not isinstance(name, str):
         raise FieldError(f"{where} ('{field_id}'): missing required string key 'name'.")
@@ -192,6 +219,12 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
         raise FieldError(
             f"{where} ('{field_id}'): field name '{name}' is invalid — lowercase letters, "
             f"digits, and underscore only, starting with a letter (e.g. 'order_date')."
+        )
+
+    if len(name) > MAX_FIELD_NAME_LENGTH:
+        raise FieldError(
+            f"{where} ('{field_id}'): field name '{name}' is {len(name)} characters long — "
+            f"at most {MAX_FIELD_NAME_LENGTH} are allowed."
         )
 
     where = f"schema '{table}', field '{name}' ({field_id})"
@@ -214,8 +247,20 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
 
     if primary_key and ftype != "UUID":
         raise FieldError(f"{where}: 'primary_key' is only valid for type UUID (got {ftype}).")
-    if ftype == "DECIMAL" and precision is None:
-        raise FieldError(f"{where}: type DECIMAL requires 'precision'.")
+    if ftype == "DECIMAL":
+        # An unspecified precision / scale gets the defaults: NUMERIC(18,2).
+        # Only a precision (10) keeps two decimals (10,2); only a scale (4) keeps
+        # precision 18 (18,4).
+        precision = DEFAULT_DECIMAL_PRECISION if precision is None else precision
+        scale = DEFAULT_DECIMAL_SCALE if scale is None else scale
+        for label, value in (("precision", precision), ("scale", scale)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise FieldError(f"{where}: '{label}' must be a whole number, 0 or more (got {value!r}).")
+        if precision < 1 or scale > precision:
+            raise FieldError(
+                f"{where}: DECIMAL needs a precision of at least 1 and a scale that is not larger "
+                f"than it (got precision {precision}, scale {scale})."
+            )
     if ftype == "SELECT":
         if (
             not isinstance(options, list)
@@ -228,6 +273,12 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
         options = tuple(options)
     elif options is not None:
         raise FieldError(f"{where}: 'options' is only valid for type SELECT.")
+    if length is not None and ftype in _LENGTH_TYPES:
+        if isinstance(length, bool) or not isinstance(length, int) or not 1 <= length <= MAX_STRING_LENGTH:
+            raise FieldError(
+                f"{where}: 'length' must be a whole number from 1 to {MAX_STRING_LENGTH:,} "
+                f"(got {length!r})."
+            )
     if ftype in RELATIONAL_TYPES and not target:
         raise FieldError(
             f"{where}: type {ftype} requires 'target' (the table/child-schema it points to)."
@@ -246,6 +297,8 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
             # so every other file only ever has to handle one case
             # ("None means id"), not two spellings of it.
 
+    validate_default(default, ftype=ftype, length=length, options=options, where=where)
+
     return Field(
         id=field_id,
         name=name,
@@ -263,3 +316,81 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
         list=list_in_view,
         group=group,
     )
+
+
+def validate_default(
+    default: Any, *, ftype: str, length: int | None, options: Any, where: str
+) -> None:
+    """A declared default must be something the column can hold: the right
+    kind of value for the type, within the length, and (SELECT) one of the
+    options. Caught when the file is loaded, instead of as a Postgres error in
+    the middle of a migration. Strings that Postgres itself reads as the type
+    ("1" for an INT, "true" for a BOOLEAN) are accepted, because schema files
+    written that way already exist."""
+    if default is None:
+        return
+
+    def bad(why: str) -> None:
+        raise FieldError(f"{where}: default {default!r} is not valid for a {ftype} field — {why}.")
+
+    if ftype in _LENGTH_TYPES or ftype in ("TEXT", "FILE"):
+        if not isinstance(default, str):
+            bad("it must be text")
+        limit = {"TEXT": None, "FILE": 32}.get(ftype, length or DEFAULT_STRING_LENGTH)
+        if limit is not None and len(default) > limit:
+            bad(f"it is {len(default)} characters long and the length is {limit}")
+        if ftype == "SELECT" and default not in (options or ()):
+            bad(f"it must be one of the options {list(options or ())}")
+    elif ftype == "BOOLEAN":
+        ok = isinstance(default, bool) or (
+            isinstance(default, int) and default in (0, 1)
+        ) or (isinstance(default, str) and default.strip().lower() in _BOOL_WORDS)
+        if not ok:
+            bad("use true or false")
+    elif ftype in _INT_LIMITS:
+        try:
+            if isinstance(default, bool) or isinstance(default, float):
+                raise ValueError
+            number = int(default) if isinstance(default, (int, str)) else None
+            if number is None or abs(number) > _INT_LIMITS[ftype]:
+                raise ValueError
+        except ValueError:
+            bad(f"use a whole number within {ftype}'s range")
+    elif ftype in ("FLOAT", "DECIMAL"):
+        try:
+            if isinstance(default, bool) or not isinstance(default, (int, float, str)):
+                raise ValueError
+            float(default)
+        except ValueError:
+            bad("use a number")
+    elif ftype in ("DATE", "DATETIME"):
+        if not isinstance(default, str):
+            bad("use an ISO date or one of now / today")
+        if default.strip().lower() not in _NOW_DEFAULTS:
+            try:
+                if ftype == "DATE":
+                    _dt.date.fromisoformat(default.strip())
+                else:
+                    _dt.datetime.fromisoformat(default.strip().replace("Z", "+00:00"))
+            except ValueError:
+                bad("use an ISO date (2026-01-31 / 2026-01-31T10:00:00) or one of now / today")
+    elif ftype == "TIME":
+        try:
+            _dt.time.fromisoformat(str(default).strip())
+        except ValueError:
+            bad("use a time such as 09:30:00")
+    elif ftype in ("JSON", "MULTIFILE"):
+        if isinstance(default, str):
+            try:
+                json.loads(default)
+            except ValueError:
+                bad("a text default must itself be valid JSON")
+        elif not isinstance(default, (dict, list, int, float, bool)):
+            bad("use JSON (an object, a list, a number or valid JSON text)")
+    elif ftype in ("UUID", "REFERENCE"):
+        try:
+            _uuid.UUID(str(default))
+        except ValueError:
+            bad("use a UUID")
+    elif ftype == "TABLE":
+        bad("a child-table field has no column, so it cannot have a default")

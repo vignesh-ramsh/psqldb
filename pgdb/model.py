@@ -33,6 +33,7 @@ exist everywhere it might fire.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from dataclasses import field as dc_field
@@ -44,6 +45,7 @@ from . import schema_spec
 from .fields import Field, FieldError, parse_field
 from .schema_spec import CodecError
 
+_logger = logging.getLogger("pgdb")
 _SLUG_RE = re.compile(r"[^a-z0-9_]+")
 POSTGRES_IDENTIFIER_LIMIT = 63  # NAMEDATALEN - 1; Postgres silently truncates past this
 
@@ -103,6 +105,14 @@ def slugify_table_name(filename_stem: str, *, system: bool = False) -> str:
     go through this function at all, so this is a defensive collision guard
     against a THIRD-PARTY schema claiming one of those exact reserved names,
     not something that governs pgdb's own bootstrap tables."""
+    stray = sorted({c for c in filename_stem if ord(c) > 127})
+    if stray:
+        raise SchemaError(
+            f"schema filename '{filename_stem}' contains non-English character(s) {stray} — a file "
+            f"name becomes the table name, so it may only use English letters (a-z), digits, "
+            f"spaces, '-' and '_'. (Replacing them silently would let two different names end up "
+            f"as the same table.)"
+        )
     raw = _SLUG_RE.sub("_", filename_stem.strip().lower())
     keep_prefix = system and raw.startswith("_")
     core = raw.strip("_")
@@ -180,6 +190,10 @@ class TableSchema:
     # see pgdb.migrate: never creates its table (skip+warn if missing),
     # diffed against ONLY the fields this same plugin already owns on that
     # table (never another plugin's, and never TABLE-typed/child fields)
+    warnings: tuple[str, ...] = ()  # load-time notices (a skipped field, ...) that
+    # pgdb.migrate adds to the plan's warnings
+    skipped_fields: tuple[str, ...] = ()  # names of fields left out because the file gave them
+    # no id; their columns, if any exist, are kept by the migration
     unique_together: list[dict] = dc_field(default_factory=list)  # [{"key": ..., "fields": [...]}, ...] —
     # a composite (multi-column) natural key, for the shape a single
     # field's own "unique": true can't express (e.g. one attendance row
@@ -217,8 +231,20 @@ class TableSchema:
         return [f for f in self.fields if f.type == "TABLE"]
 
 
+#: Column names pgdb adds to every normal table itself. A patch cannot declare
+#: one either (it would be a second column of the same name).
+RESERVED_COLUMN_NAMES = frozenset(f.name for f in NORMAL_SYSTEM_FIELDS)
+
+
 def _parse_fields_and_indexes(
-    raw: dict, path: Path, *, table: str, known_system_columns: set[str]
+    raw: dict,
+    path: Path,
+    *,
+    table: str,
+    known_system_columns: set[str],
+    reserved_names: frozenset[str] | set[str] = frozenset(),
+    is_patch: bool = False,
+    skipped: list[str] | None = None,
 ) -> tuple[list[Field], list[dict]]:
     raw_fields = raw.get("fields", [])
     if not isinstance(raw_fields, list):
@@ -228,10 +254,21 @@ def _parse_fields_and_indexes(
     seen_names: dict[str, int] = {}
     fields: list[Field] = []
     for i, rf in enumerate(raw_fields):
+        if isinstance(rf, dict) and not rf.get("id"):
+            # No id: the field is skipped (not created) and the plan warns. Its id
+            # is its identity, so there is nothing to create or compare it by.
+            if skipped is not None:
+                skipped.append(str(rf.get("name") or f"#{i + 1}"))
+            continue
         try:
             f = parse_field(rf, table=table, index=i)
         except FieldError as exc:
             raise SchemaError(f"{path}: {exc}") from exc
+        if f.name in reserved_names:
+            raise SchemaError(
+                f"{path}: field '{f.name}' ({f.id}) uses a name that is reserved — pgdb adds a "
+                f"column called '{f.name}' to the table itself. Choose another name."
+            )
         if f.id in seen_ids:
             raise SchemaError(
                 f"{path}: field id '{f.id}' used twice (field #{seen_ids[f.id] + 1} "
@@ -259,12 +296,40 @@ def _parse_fields_and_indexes(
                 f"{path}: each 'index' entry needs a 'key' and a non-empty 'fields' list."
             )
         _check_key(key, "index", path)
-        unknown = [f for f in idx_fields if f not in known_columns]
-        if unknown:
+        # A patch may index columns of the table it extends (the owner's own
+        # fields and system columns), which this file cannot see: pgdb.migrate
+        # checks those against the whole table once everything is loaded.
+        unknown = [f for f in idx_fields if f not in known_columns and f not in (skipped or ())]
+        if unknown and not is_patch:
             raise SchemaError(f"{path}: index '{key}' references unknown field(s) {unknown}.")
+        # A child-table (TABLE) field has no column to index: it is left out of
+        # the index (and the whole index when nothing is left) instead of
+        # failing in the middle of a migration.
+        table_fields = {f.name for f in fields if f.type == "TABLE"} | set(skipped or ())
+        left_out = [f for f in idx_fields if f in table_fields]
+        if left_out:
+            _logger.warning(
+                "%s: index '%s' lists field(s) %s that have no column here (child-table or "
+                "skipped fields) — left out of the index.",
+                path,
+                key,
+                left_out,
+            )
+            idx_fields = [f for f in idx_fields if f not in table_fields]
+            if not idx_fields:
+                continue
         indexes.append({"key": key, "fields": idx_fields})
 
     return fields, indexes
+
+
+def _skipped_warnings(path: Path, skipped: list[str]) -> tuple[str, ...]:
+    return tuple(
+        f"{path.name}: field '{name}' has no id, so it "
+        f"is skipped — it is not created, and a column that already exists is left as it is. "
+        f"Give it an id (for example \"AA07\") to use it."
+        for name in skipped
+    )
 
 
 def _parse_unique_together(
@@ -341,8 +406,14 @@ def load_schema_file(path: Path, *, plugin: str) -> TableSchema:
         [] if system else (list(CHILD_SYSTEM_FIELDS) if child else list(NORMAL_SYSTEM_FIELDS))
     )
     known_system_columns = {sf.name for sf in system_fields}
+    skipped: list[str] = []
     fields, indexes = _parse_fields_and_indexes(
-        raw, path, table=table, known_system_columns=known_system_columns
+        raw,
+        path,
+        table=table,
+        known_system_columns=known_system_columns,
+        reserved_names=known_system_columns,
+        skipped=skipped,
     )
     unique_together = _parse_unique_together(
         raw, path, known_columns={f.name for f in fields} | known_system_columns
@@ -399,6 +470,8 @@ def load_schema_file(path: Path, *, plugin: str) -> TableSchema:
         indexes=indexes,
         system_fields=system_fields,
         unique_together=unique_together,
+        warnings=_skipped_warnings(path, skipped),
+        skipped_fields=tuple(skipped),
     )
 
 
@@ -443,14 +516,19 @@ def load_patch_file(path: Path, *, plugin: str) -> TableSchema:
 
     table = slugify_table_name(path.stem, system=True)  # permissive: a patch never creates a
     # table, only resolves to whatever a schema already created — see slugify_table_name's docstring
-    fields, indexes = _parse_fields_and_indexes(raw, path, table=table, known_system_columns=set())
-
-    for f in fields:
-        if f.type == "TABLE":
-            raise SchemaError(
-                f"{path}: field '{f.name}' is type TABLE — patches cannot declare "
-                f'child tables (that requires "child": true in a schema, not a patch).'
-            )
+    skipped: list[str] = []
+    fields, indexes = _parse_fields_and_indexes(
+        raw,
+        path,
+        table=table,
+        known_system_columns=set(),
+        reserved_names=RESERVED_COLUMN_NAMES,
+        is_patch=True,
+        skipped=skipped,
+    )
+    # A TABLE field in a patch gives the patched table a child table. The child's
+    # own schema ("child": true) belongs to THIS plugin; pgdb.migrate skips the
+    # field, with a warning, while that schema or the patched table is missing.
 
     return TableSchema(
         table=table,
@@ -463,6 +541,8 @@ def load_patch_file(path: Path, *, plugin: str) -> TableSchema:
         indexes=indexes,
         system_fields=[],
         is_patch=True,
+        warnings=_skipped_warnings(path, skipped),
+        skipped_fields=tuple(skipped),
     )
 
 

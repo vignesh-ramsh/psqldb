@@ -276,6 +276,22 @@ def _scope_plan(plan: migrate.MigrationPlan, plugin: str) -> None:
     plan.schemas = [s for s in plan.schemas if s.plugin == plugin]
 
 
+def _ask_renames(plan: migrate.MigrationPlan) -> dict[str, str]:
+    """For each undeclared table whose fields and data types are exactly those of
+    a table about to be created, ask whether the schema file was renamed. Yes:
+    the table is renamed (its data kept). No: the new table is created as the
+    plan says. Never asked with --yes (nothing can answer)."""
+    chosen: dict[str, str] = {}
+    for old, new in plan.rename_candidates:
+        if typer.confirm(
+            f"Table '{old}' is no longer declared, and '{new}' has exactly its fields and data "
+            f"types. Rename '{old}' to '{new}' (keeps the data)? [No creates '{new}' empty]",
+            default=False,
+        ):
+            chosen[old] = new
+    return chosen
+
+
 def _print_plan(plan: migrate.MigrationPlan) -> None:
     """Shows only the REAL diff (Op.maintenance ops — audit-table/index/
     trigger self-healing, appended unconditionally on every build_plan()
@@ -564,6 +580,12 @@ def migrate_(
         False, "--yes", "-y", help="Skip the confirmation prompt (for CI/non-interactive use)."
     ),
     allow_drops: bool = typer.Option(False, "--allow-drops", help=ALLOW_DROPS_HELP),
+    concurrent_indexes: bool = typer.Option(
+        False,
+        "--concurrent-indexes",
+        help="Build new indexes with CREATE INDEX CONCURRENTLY after the rest of the migration "
+        "has been applied, so a very large table is not write-locked while they build.",
+    ),
 ) -> None:
     """Diff every registered schema AND patch against the live DB, show the
     plan, and — after confirmation — apply it. Always shows the plan first,
@@ -601,6 +623,18 @@ def migrate_(
                 the_plan = await migrate.build_plan(
                     conn, schemas, patches, only_table=table, allow_drops=allow_drops
                 )
+                renames = {} if yes else _ask_renames(the_plan)
+                if renames:
+                    # Planned again as if the renames had happened, so the new schema
+                    # file decides what each renamed table keeps.
+                    the_plan = await migrate.build_plan(
+                        conn,
+                        schemas,
+                        patches,
+                        only_table=table,
+                        allow_drops=allow_drops,
+                        renames=renames,
+                    )
                 if plugin:
                     _scope_plan(the_plan, plugin)  # ops AND schemas — see _scope_plan
                 _print_plan(the_plan)
@@ -616,7 +650,9 @@ def migrate_(
                         # by hand, just silently: no confirmation prompt,
                         # no per-plugin file below, nothing for a human to
                         # review, because nothing genuinely changed.
-                        await migrate.apply_plan(conn, the_plan, reference=reference)
+                        await migrate.apply_plan(
+                            conn, the_plan, reference=reference, concurrent_indexes=concurrent_indexes
+                        )
                     return False
                 if not yes and not typer.confirm("Proceed?", default=False):
                     console.print("[dim]Aborted — nothing applied.[/dim]")
@@ -632,7 +668,9 @@ def migrate_(
                     ),
                 )
                 if not the_plan.is_empty():
-                    await migrate.apply_plan(conn, the_plan, reference=reference)
+                    await migrate.apply_plan(
+                            conn, the_plan, reference=reference, concurrent_indexes=concurrent_indexes
+                        )
                 try:
                     ran = await routines.run_pending(
                         conn, to_run, on_start=_print_routine_start, on_done=_print_routine_done

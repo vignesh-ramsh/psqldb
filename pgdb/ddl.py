@@ -66,7 +66,11 @@ def _system_column_sql(f: Field, *, parent_table: str | None) -> str:
 
 
 def _user_column_sql(
-    f: Field, *, owner_table: str, ref_columns: dict[tuple[str, str], RefColumn]
+    f: Field,
+    *,
+    owner_table: str,
+    ref_columns: dict[tuple[str, str], RefColumn],
+    deferred: bool = False,
 ) -> str:
     if f.primary_key:
         # Same shape a normal table's auto-injected id gets (_system_column_sql's
@@ -90,7 +94,7 @@ def _user_column_sql(
         parts.append("NOT NULL")
     if f.default is not None:
         parts.append(f"DEFAULT {default_sql(f)}")
-    if ref is not None:
+    if ref is not None and not deferred:
         parts.append(f'REFERENCES "{ref.table}"("{ref.column}") ON DELETE RESTRICT')
     sql = " ".join(parts)
     if f.unique:
@@ -138,6 +142,7 @@ def create_table_sql(
     *,
     parent_table: str | None = None,
     ref_columns: dict[tuple[str, str], RefColumn] | None = None,
+    deferred_refs: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Returns the statements to create `schema` from nothing: the table,
     its indexes, and — for non-system tables — the soft-delete + updated_at
@@ -152,7 +157,14 @@ def create_table_sql(
         columns.append(_system_column_sql(f, parent_table=parent_table))
     for f in schema.fields:
         if f.is_column():
-            columns.append(_user_column_sql(f, owner_table=schema.table, ref_columns=ref_columns))
+            columns.append(
+                _user_column_sql(
+                    f,
+                    owner_table=schema.table,
+                    ref_columns=ref_columns,
+                    deferred=f.name in deferred_refs,
+                )
+            )
     # Table-level constraints mixed into the same paren'd list Postgres
     # already accepts column defs in — a brand-new table gets its
     # unique_together groups inline here; an EXISTING table picking one up
@@ -170,6 +182,17 @@ def create_table_sql(
     if not schema.system:
         stmts += trigger_attach_sql(schema.table)
     return stmts
+
+
+def deferred_foreign_key_sql(table: str, column: str, ref: RefColumn) -> str:
+    """The foreign key of a REFERENCE that points around a circle, added after
+    both tables exist. NO ACTION + DEFERRABLE INITIALLY IMMEDIATE: checked
+    straight away like the usual RESTRICT key, but a transaction may say
+    SET CONSTRAINTS ... DEFERRED to fill both sides before the check."""
+    return (
+        f'ALTER TABLE "{table}" ADD CONSTRAINT "{table}_{column}_fkey" FOREIGN KEY ("{column}") '
+        f'REFERENCES "{ref.table}"("{ref.column}") ON DELETE NO ACTION DEFERRABLE INITIALLY IMMEDIATE'
+    )
 
 
 def index_method(schema: TableSchema, idx: dict) -> str:
@@ -336,6 +359,7 @@ BOOTSTRAP_STRUCTURAL_SQL: list[str] = [
         ref_field   TEXT,
         source      TEXT NOT NULL DEFAULT 'schema' CHECK (source IN ('schema', 'patch')),
         plugin      TEXT NOT NULL,
+        options     TEXT,
         created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
         updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
         PRIMARY KEY ("table", id)
@@ -396,6 +420,12 @@ BOOTSTRAP_STRUCTURAL_SQL: list[str] = [
 ]
 
 BOOTSTRAP_FUNCTIONS_SQL: list[str] = [
+    # _field_registry.options (a SELECT field's options as JSON text) was added
+    # after the table first shipped. Added here, with IF EXISTS / IF NOT EXISTS,
+    # so an already-bootstrapped project picks it up on its next migrate without
+    # a manual ALTER; a project that is not bootstrapped yet gets it from the
+    # CREATE TABLE below.
+    "ALTER TABLE IF EXISTS _field_registry ADD COLUMN IF NOT EXISTS options TEXT",
     # UUID v7 (time-ordered: 48-bit millisecond timestamp prefix, then version, variant and a tail), not Postgres's
     # built-in gen_random_uuid() (v4, fully random) — a v4 PK causes real B-tree fragmentation on every insert (each
     # one lands on a random leaf page); v7 mostly appends, like a sequential int PK would, while keeping UUID's

@@ -74,9 +74,9 @@ class UniqueTogetherSpec(Struct, forbid_unknown_fields=True):
 
 
 class FieldSpec(Struct, forbid_unknown_fields=True):
-    id: str
     name: str
     type: FieldType
+    id: str | None = None  # a field with no id is skipped with a warning (pgdb.model)
     required: bool = False
     req: bool = False  # legacy alias for `required` (pgdb.fields.parse_field
     # still reads raw.get("required", raw.get("req", False))) — kept here only
