@@ -910,10 +910,11 @@ def backup(
     plugin: str = typer.Option(None, "-p", "--plugin", help="Only back up this plugin's tables."),
     table: str = typer.Option(None, "-t", "--table", help="Only back up this one table."),
     out: Path = typer.Option(
-        None, "--out", help="Output file. Defaults to backups/db/<timestamp>.dump."
+        None, "--out", help="Output file. Defaults to backups/pgdb-<timestamp>.dump."
     ),
 ) -> None:
-    """pg_dump the database (or a subset of it) into backups/db/."""
+    """pg_dump the database (or a subset of it) into backups/. Plain pg_dump output (NOT encrypted): for a
+    full, encrypted backup of the project use `arc backup`."""
     root = _root_or_exit()
     if shutil.which("pg_dump") is None:
         err_console.print("`pg_dump` was not found on PATH. Install the PostgreSQL client tools.")
@@ -924,7 +925,7 @@ def backup(
         import datetime as dt
 
         ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
-        out = root / "backups" / "db" / f"{ts}.dump"
+        out = root / "backups" / f"pgdb-{ts}.dump"
     # A dump holds every row, password hashes included: its folder and the file are the owner's alone,
     # and the file is made so BEFORE pg_dump opens it (it keeps the mode it finds).
     permissions.create_private_dir(out.parent)
