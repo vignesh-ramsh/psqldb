@@ -774,11 +774,31 @@ class PgDbProvider:
             return await conn.fetchval(query, *params)
 
     async def health(self) -> dict:
+        """The standard report (admin/_health.py describes it) plus the original `version` and `pool` keys."""
+        pool = self.pool_stats()
+        in_use = pool["size"] - pool["idle"]
+        crowded = pool["max_size"] > 0 and in_use >= pool["max_size"]
+        pool_check = {
+            "label": "Connection pool",
+            "status": "warning" if crowded else "ok",
+            "detail": f"{in_use} of {pool['max_size']} connections in use" + (" - requests may wait for one" if crowded else ""),
+        }
+        metrics = [{"label": "Connections open", "value": pool["size"]}, {"label": "Connections idle", "value": pool["idle"]}]
         try:
             version = await self.fetch_val("select version()")
-            return {"ok": True, "version": version, "pool": self.pool_stats()}
         except Exception as exc:
-            return {"ok": False, "error": str(exc), "pool": self.pool_stats()}
+            return {
+                "ok": False, "error": str(exc), "pool": pool,
+                "summary": "PostgreSQL does not answer.",
+                "checks": [{"label": "Database", "status": "down", "detail": str(exc)}, pool_check],
+                "metrics": metrics,
+            }
+        return {
+            "ok": True, "version": version, "pool": pool,
+            "summary": "PostgreSQL storage for every plugin.",
+            "checks": [{"label": "Database", "status": "ok", "detail": str(version).split(" on ")[0]}, pool_check],
+            "metrics": metrics,
+        }
 
     def metrics(self) -> dict:
         """arc.metrics.collect()'s duck-typed hook. Deliberately NOT just
