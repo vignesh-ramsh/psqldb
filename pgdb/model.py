@@ -203,6 +203,10 @@ class TableSchema:
     # (schema_spec.PatchFileSpec has no such field at all, rejected
     # structurally). Rendered as a real Postgres UNIQUE constraint and
     # diffed like one — see pgdb.ddl/pgdb.migrate.
+    layout: tuple[dict, ...] = ()  # UI-only, never read by migrate/relay: how the admin Row Details
+    # popup lays this table out — the file's `fields` list in order, each entry either
+    # {"field": <name>} or a break {"break": "tab" | "section" | "column", "label"?, "collapsed"?}.
+    # Empty when the file has no breaks (see _split_layout).
 
     def all_fields(self) -> list[Field]:
         return [*self.system_fields, *self.fields]
@@ -234,6 +238,74 @@ class TableSchema:
 #: Column names pgdb adds to every normal table itself. A patch cannot declare
 #: one either (it would be a second column of the same name).
 RESERVED_COLUMN_NAMES = frozenset(f.name for f in NORMAL_SYSTEM_FIELDS)
+
+
+#: Layout breaks: entries of a schema file's `fields` list that are not fields. UI-only (the
+#: admin Row Details popup); they have no id and no name, never become columns, and are taken
+#: out of `fields` before anything else reads it.
+BREAK_KINDS = ("tab", "section", "column")
+MAX_COLUMN_BREAKS_PER_SECTION = 3
+MAX_BREAK_LABEL = 60
+
+
+def is_break(entry: Any) -> bool:
+    return isinstance(entry, dict) and "break" in entry
+
+
+def _split_layout(raw: dict, path: Path, *, is_patch: bool) -> tuple[dict, tuple[dict, ...]]:
+    """(the file without its breaks, its layout). The layout is () when there are no breaks."""
+    raw_fields = raw.get("fields", [])
+    if not isinstance(raw_fields, list) or not any(is_break(e) for e in raw_fields):
+        return raw, ()
+    if is_patch:
+        raise SchemaError(
+            f"{path}: a patch cannot hold layout breaks — the table's own schema file lays the table out."
+        )
+    layout: list[dict] = []
+    tab_labels: set[str] = set()
+    column_breaks = 0  # in the current section
+    for i, entry in enumerate(raw_fields):
+        where = f"{path}: fields[{i}]"
+        if not is_break(entry):
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                layout.append({"field": entry["name"]})
+            continue
+        kind = entry.get("break")
+        if kind not in BREAK_KINDS:
+            raise SchemaError(f"{where}: 'break' must be one of {list(BREAK_KINDS)}, not {kind!r}.")
+        allowed = {"break"} | ({"label"} if kind != "column" else set()) | ({"collapsed"} if kind == "section" else set())
+        extra = sorted(set(entry) - allowed)
+        if extra:
+            raise SchemaError(f"{where}: a {kind} break takes only {sorted(allowed)}, not {extra} (a break is not a field).")
+        item: dict = {"break": kind}
+        if kind != "column":
+            label = entry.get("label", "")
+            if not isinstance(label, str) or len(label.strip()) > MAX_BREAK_LABEL:
+                raise SchemaError(f"{where}: a {kind} break's label must be text of at most {MAX_BREAK_LABEL} characters.")
+            label = label.strip()
+            if kind == "tab":
+                if not label:
+                    raise SchemaError(f"{where}: a tab break needs a label.")
+                if label.lower() in tab_labels:
+                    raise SchemaError(f"{where}: two tabs are called '{label}'.")
+                tab_labels.add(label.lower())
+            item["label"] = label
+        if kind == "section":
+            collapsed = entry.get("collapsed", False)
+            if not isinstance(collapsed, bool):
+                raise SchemaError(f"{where}: 'collapsed' must be true or false.")
+            if collapsed:
+                item["collapsed"] = True
+        if kind == "column":
+            column_breaks += 1
+            if column_breaks > MAX_COLUMN_BREAKS_PER_SECTION:
+                raise SchemaError(
+                    f"{where}: at most {MAX_COLUMN_BREAKS_PER_SECTION} column breaks in one section."
+                )
+        else:
+            column_breaks = 0
+        layout.append(item)
+    return {**raw, "fields": [e for e in raw_fields if not is_break(e)]}, tuple(layout)
 
 
 def _parse_fields_and_indexes(
@@ -383,6 +455,7 @@ def load_schema_file(path: Path, *, plugin: str) -> TableSchema:
         raise SchemaError(f"{path}: not valid JSON ({exc}).") from exc
     if not isinstance(raw, dict):
         raise SchemaError(f"{path}: schema file must be a JSON object.")
+    raw, layout = _split_layout(raw, path, is_patch=False)
 
     # Fast structural pre-check (pgdb.schema_spec) — a typo'd key, a wrong
     # JSON type, or an unknown field `type` name fails HERE with one clear
@@ -472,6 +545,7 @@ def load_schema_file(path: Path, *, plugin: str) -> TableSchema:
         unique_together=unique_together,
         warnings=_skipped_warnings(path, skipped),
         skipped_fields=tuple(skipped),
+        layout=layout,
     )
 
 
@@ -508,6 +582,7 @@ def load_patch_file(path: Path, *, plugin: str) -> TableSchema:
         raise SchemaError(f"{path}: not valid JSON ({exc}).") from exc
     if not isinstance(raw, dict):
         raise SchemaError(f"{path}: patch file must be a JSON object.")
+    _split_layout(raw, path, is_patch=True)  # refuses breaks: a patch does not lay a table out
 
     try:
         schema_spec.validate_patch_dict(raw)
