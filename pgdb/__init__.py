@@ -789,13 +789,11 @@ class PgDbProvider:
         except Exception as exc:
             return {
                 "ok": False, "error": str(exc), "pool": pool,
-                "summary": "PostgreSQL does not answer.",
                 "checks": [{"label": "Database", "status": "down", "detail": str(exc)}, pool_check],
                 "metrics": metrics,
             }
         return {
             "ok": True, "version": version, "pool": pool,
-            "summary": "PostgreSQL storage for every plugin.",
             "checks": [{"label": "Database", "status": "ok", "detail": str(version).split(" on ")[0]}, pool_check],
             "metrics": metrics,
         }
