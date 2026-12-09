@@ -1,5 +1,7 @@
 [plugin]
 name = "pgdb"
+title = "PgDB"
+description = "PostgreSQL connection pool, schemas and migrations."
 version = "0.1.0"
 capability = "pgdb"
 requires = []
