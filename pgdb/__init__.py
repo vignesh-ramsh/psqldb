@@ -1219,31 +1219,52 @@ class PgDbProvider:
     async def wipe_plugin_tables(
         self, plugin: str, *, force: bool = False, dry_run: bool = False
     ) -> dict:
-        """Returns {"tables": [...ordered...], "audit_table": str | None,
-        "row_counts": {table: int}}. `row_counts` is always computed (even
-        on a real, non-dry-run call) so the caller can show what was about
-        to be destroyed either way. `dry_run=True` stops after computing
-        the plan — no DDL executed at all, safe to call purely to preview.
-        Raises MigrationError (never touches anything) if another plugin
-        owns fields on one of these tables and force=False."""
-        tables = {s.table for s in self.schemas() if s.plugin == plugin}
+        """One plugin's tables: `wipe_plugins_tables` for a single name. Returns {"tables": [...ordered...],
+        "audit_table": str | None, "row_counts": {table: int}}."""
+        result = await self.wipe_plugins_tables([plugin], force=force, dry_run=dry_run)
+        audit = result["audit_tables"]
+        return {
+            "tables": result["tables"],
+            "audit_table": audit[0] if audit else None,
+            "row_counts": result["row_counts"],
+        }
+
+    async def wipe_plugins_tables(
+        self, plugins: list[str], *, force: bool = False, dry_run: bool = False
+    ) -> dict:
+        """Drops every table owned by ANY of `plugins` (and each one's audit table) in one pass. Returns
+        {"tables": [...ordered...], "audit_tables": [...], "row_counts": {table: int}}. `row_counts` is always
+        computed (even on a real, non-dry-run call) so the caller can show what was about to be destroyed either
+        way. `dry_run=True` stops after computing the plan — no DDL executed at all, safe to call purely to
+        preview.
+
+        The plugins are wiped TOGETHER, which changes two checks that a plugin-by-plugin loop would get wrong:
+        fields that one of the named plugins patched onto another named plugin's table do not count as "another
+        plugin's data" (they go with the table, and the owner of those fields is being wiped too), and the drop
+        order covers REFERENCE edges between tables of different named plugins (the referencing table first).
+        Raises MigrationError (never touches anything) if a plugin NOT in `plugins` owns fields on one of these
+        tables and force=False, or if the tables reference each other in a cycle."""
+        names = list(dict.fromkeys(plugins))
+        owner_of = {s.table: s.plugin for s in self.schemas() if s.plugin in names}
+        tables = set(owner_of)
         if not tables:
-            return {"tables": [], "audit_table": None, "row_counts": {}}
+            return {"tables": [], "audit_tables": [], "row_counts": {}}
 
         if not force:
             foreign = await self.fetch(
                 'SELECT DISTINCT "table", plugin FROM _field_registry '
-                'WHERE "table" = ANY($1) AND plugin != $2',
+                'WHERE "table" = ANY($1) AND NOT (plugin = ANY($2))',
                 list(tables),
-                plugin,
+                names,
             )
             if foreign:
                 detail = ", ".join(
                     f"'{r['table']}' (has fields owned by '{r['plugin']}')" for r in foreign
                 )
+                wiping = ", ".join(f"'{name}'" for name in names)
                 raise migrate.MigrationError(
-                    f"cannot wipe '{plugin}': {detail} — another plugin has patched fields onto "
-                    f"a table '{plugin}' owns; dropping it would destroy that plugin's columns "
+                    f"cannot wipe {wiping}: {detail} — a plugin that is not being wiped has patched fields onto "
+                    f"a table being dropped; dropping it would destroy that plugin's columns "
                     f"and data too. Pass force=True to do it anyway."
                 )
 
@@ -1253,32 +1274,33 @@ class PgDbProvider:
             else sorted(tables)
         )
 
-        audit_table = f"_audit_{plugin}"
-        exists = await self.fetch_val(
-            "SELECT 1 FROM information_schema.tables WHERE table_name = $1", audit_table
+        audit_names = {f"_audit_{plugin}": plugin for plugin in sorted(set(owner_of.values()))}
+        existing = await self.fetch(
+            "SELECT table_name FROM information_schema.tables WHERE table_name = ANY($1)",
+            list(audit_names),
         )
-        audit_table = audit_table if exists else None
-        all_tables = [*ordered, *([audit_table] if audit_table else [])]
+        audit_tables = sorted(row["table_name"] for row in existing)
+        all_tables = [*ordered, *audit_tables]
 
         row_counts = {t: await self.fetch_val(f'SELECT COUNT(*) FROM "{t}"') for t in all_tables}
 
         if dry_run:
-            return {"tables": ordered, "audit_table": audit_table, "row_counts": row_counts}
+            return {"tables": ordered, "audit_tables": audit_tables, "row_counts": row_counts}
 
         for table in all_tables:
             await self._drop_table_for_wipe(table, force=force)
-        if audit_table:
+        for audit_table in audit_tables:
             # The trigger itself disappears along with its table (a
             # trigger is a property of the table it's attached to) — only
             # the shared trigger FUNCTION is a separate object that
             # outlives it and needs its own cleanup.
-            await self.execute(f'DROP FUNCTION IF EXISTS "arc_audit_{plugin}"() CASCADE')
+            await self.execute(f'DROP FUNCTION IF EXISTS "arc_audit_{audit_names[audit_table]}"() CASCADE')
 
         await self.execute('DELETE FROM _field_registry WHERE "table" = ANY($1)', all_tables)
         await self.execute('DELETE FROM _unique_together WHERE "table" = ANY($1)', all_tables)
         await self.execute('DELETE FROM _patch_history WHERE "table" = ANY($1)', all_tables)
 
-        return {"tables": ordered, "audit_table": audit_table, "row_counts": row_counts}
+        return {"tables": ordered, "audit_tables": audit_tables, "row_counts": row_counts}
 
     async def _drop_table_for_wipe(self, table: str, *, force: bool) -> None:
         try:
@@ -1435,3 +1457,22 @@ def register(kernel: Any) -> None:
     # register(), so the subscription is attributed to "pgdb" and dies
     # with this kernel on a re-boot (arc.events' per-Kernel registry).
     arc.events.on(arc.events.RELOAD_EVENT, provider.reconcile)
+    # What pgdb emits, so `arc events` can list it. Payload fields are the keyword arguments every handler gets.
+    arc.events.declare(
+        "pgdb.schema.changed",
+        doc="A table's schema was registered or changed in THIS process (rich, process-local; other processes get "
+        "the generic system.reload and reconcile from the database).",
+        payload=["table", "plugin"],
+    )
+    arc.events.declare(
+        migrate.PRE_MIGRATION_EVENT,
+        doc="A migration was confirmed and is about to be applied; the database still has the OLD shape. Fires "
+        "only when there is real work, from `arc pgdb migrate` and the admin's Apply Now.",
+        payload=["schema_version", "source", "reference", "plugin", "table", "changes", "routines"],
+    )
+    arc.events.declare(
+        migrate.POST_MIGRATION_EVENT,
+        doc="A migration finished and the lock was released; the database has the NEW shape. Never fires for a "
+        "failed or aborted migration. Same payload as pgdb.premigration.",
+        payload=["schema_version", "source", "reference", "plugin", "table", "changes", "routines"],
+    )
